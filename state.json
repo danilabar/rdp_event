@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "positions": {
+    "Security": {
+      "lastTime": "2026-12-14T11:05:14.9972911+03:00",
+      "recordId": 6601699
+    },
+    "Gateway": null
+  },
+  "baseline": [
+    "10.32.50.12",
+    "10.32.60.109"
+  ],
+  "bruteForce": {}
+}

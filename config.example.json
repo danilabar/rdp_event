@@ -1,0 +1,97 @@
+{
+    // rdp-audit — пример конфигурации.
+    // Скопируйте файл в config.json (или укажите путь через -config) и отредактируйте.
+    // Комментарии и «хвостовые» запятые допустимы: парсер PS 7 их пропускает.
+
+    // События и журналы, анализируемые при аудите
+    "events": {
+        "processEventIds": [4778, 4779], // события входа/выхода RDP (Logon/Logoff)
+        "gatewayLogName": "Microsoft-Windows-TerminalServices-Gateway/Operational",
+        "readEventLogs": true // читать журналы событий при анализе
+    },
+
+    // Политики проверки подключений (включение и параметры)
+    "policies": {
+        "unknownIp": {
+            "enabled": true,
+            "severity": "warning" // info | warning | warn | critical (warning нормализуется в warn)
+        },
+        // Доверенные IP-адреса: общий список для политик unknownIp и gatewaySuspicious.
+        // События с этих адресов не помечаются этими политиками (для blacklist не действует).
+        "whitelist": [
+            "192.168.1.90", // рабочая станция администратора
+            "10.0.0.7"      // доверенный сервер-шлюз
+        ],
+        "blacklist": {
+            "enabled": true,
+            "ips": [
+                "203.0.113.66", // известный источник атак
+                "198.51.100.42"
+            ]
+        },
+        "bruteForce": {
+            "enabled": true,
+            "maxFailures": 5,       // порог неудачных попыток
+            "windowMinutes": 10     // окно, в котором считаются попытки
+        },
+        "workHours": {
+            "enabled": false,
+            "start": "09:00",
+            "end": "18:00"
+        },
+        "localAccounts": {
+            "enabled": true
+        },
+        "gatewaySuspicious": {
+            "enabled": true
+        }
+    },
+
+    // Файл состояния: последняя обработанная позиция журналов, baseline известных IP,
+    // счётчики brute-force. Создаётся автоматически при первом запуске.
+    "state": {
+        "path": "state.json",
+        // Автонакопление baseline: IP успешных подключений (Security 4624 LogonType 10,
+        // Gateway 300) добавляются в baseline состояния. IP из policies.whitelist
+        // в baseline не попадают.
+        "autoLearnBaseline": true
+    },
+
+    // SMTP-уведомления
+    "smtp": {
+        "host": "smtp.example.com",
+        "port": 587,
+        "tls": true,
+        "from": "rdp-audit@example.com",
+        "to": ["admin@example.com"],
+        "user": "rdp-audit@example.com",
+        // Уведомления об ошибках работы инструмента (недоступность журнала, сбой
+        // отправки основного уведомления): письмо уровня critical с текстом ошибки.
+        "notifyOnError": false,
+        // Пароль берётся из переменной окружения ИЛИ из файла.
+        // Значение пароля в конфиг и в вывод print-config НЕ попадает.
+        "passwordFrom": { "env": "RDP_AUDIT_SMTP_PASSWORD" }
+        // альтернатива: "passwordFrom": { "file": "C:\\secrets\\smtp-password.txt" }
+    },
+
+    // Расписания
+    "scheduling": {
+        "loopIntervalMinutes": 60, // интервал команды loop
+        "install": {
+            "at": "09:00",                 // время запуска задачи (install), ЧЧ:ММ
+            "privileges": "HighestAvailable", // привилегии задачи: HighestAvailable | LeastPrivilege
+            "taskName": "rdp-audit",       // имя задачи в Планировщике (install)
+            "description": "rdp-audit: ежедневный аудит RDP-подключений Windows", // описание задачи (необязательно)
+            "user": ""                     // учётная запись, от которой запускается задача;
+                                           // пусто = текущий пользователь (может требовать админских прав)
+        },
+        "mailOutFile": "" // для dry-run: писать письмо в файл вместо отправки
+    },
+
+    // Логирование
+    "logging": {
+        "path": "rdp-audit.log",
+        "level": "info", // debug | info | warning | error
+        "maxSize": "10MB"
+    }
+}
