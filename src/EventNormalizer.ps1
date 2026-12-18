@@ -20,6 +20,11 @@
     событие при этом НЕ отбрасывается (кроме 4624 с LogonType != 10 —
     это не RDP-вход, такое событие не участвует в аудите).
 
+    Форматы событий: Security использует <EventData><Data Name='...'>, а
+    события RDP Gateway (200/300/302/303/312) — <UserData><EventInfo><Username>
+    <IpAddress>... (namespace 'aag'). Оба формата поддерживаются; позиционные
+    <Data> без атрибута Name также читаются (по индексу).
+
     Экспортируемые функции:
       New-RdpAuditEvent                    — конструктор события с дефолтами
       ConvertFrom-RdpAuditSecurityEvent    — EventLogRecord/фикстура -> событие Security
@@ -51,15 +56,37 @@ function ConvertTo-RdpAuditInt {
 function Test-RdpAuditIpString {
     <#
     .SYNOPSIS
-        Проверяет, что строка похожа на IP-адрес (IPv4 или IPv6).
-        IPv6 принимается по наличию ':' и только hex-символов (с опциональными
-        разделителями ':' '.' и зоной '%'), чтобы 'server1:3389' не считался IP.
+        Проверяет, что строка — IP-адрес (IPv4 или IPv6), без порта.
+
+    .DESCRIPTION
+        IPv4 — строго четыре октета (0..255). IPv6 — проверяется
+        [System.Net.IPAddress]::TryParse с предварительным снятием зоны
+        ('%12'), при этом результат обязан быть InterNetworkV6.
+        Строки вида 'server1:3389' и '203.0.113.9:51820' IP-адресами НЕ считаются:
+        порт отбрасывает ConvertTo-RdpAuditIpOrEmpty.
     #>
     param([AllowNull()][string]$Value)
     if ([string]::IsNullOrWhiteSpace($Value)) { return $false }
     $v = $Value.Trim()
-    if ($v -match '^\d{1,3}(\.\d{1,3}){3}$') { return $true }
-    if ($v -match '^[0-9a-fA-F:.%]+$' -and $v -match ':') { return $true } # IPv6
+    if ($v -eq '-') { return $false }
+    if ($v -match '^<.*>$') { return $false } # маска Windows <IP_ADDRESS>
+
+    if ($v -match '^\d{1,3}(\.\d{1,3}){3}$') {
+        foreach ($part in $v.Split('.')) {
+            if ([int]$part -gt 255) { return $false }
+        }
+        return $true
+    }
+
+    if ($v -match ':' -and $v -notmatch '\s') {
+        $candidate = $v -replace '%[^%]*$', '' # зона link-local (fe80::1%12)
+        $addr = $null
+        if ([System.Net.IPAddress]::TryParse($candidate, [ref]$addr) -and
+            $addr.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetworkV6) {
+            return $true
+        }
+    }
+
     return $false
 }
 
@@ -67,47 +94,123 @@ function ConvertTo-RdpAuditIpOrEmpty {
     <#
     .SYNOPSIS
         Нормализует IP-значение из события: пусто/'-'/'<IP_ADDRESS>'/не-IP -> ''.
+        Снимает порт: '203.0.113.9:51820' -> '203.0.113.9',
+        '[2001:db8::1]:443' -> '2001:db8::1'.
     #>
     param([AllowNull()]$Value)
     if ($null -eq $Value) { return '' }
-    $v = "$Value".Trim()
+    $v = "$Value".Trim().Trim('"', "'")
     if ($v -eq '' -or $v -eq '-') { return '' }
     if ($v -match '^<.*>$') { return '' } # маска Windows <IP_ADDRESS> (локальный сеанс)
+
+    # '[IPv6]:port' или '[IPv6]'
+    if ($v -match '^\[(?<host>[^\]]+)\](?::\d{1,5})?$') {
+        $v = $Matches['host'].Trim()
+    }
+
     if (Test-RdpAuditIpString -Value $v) { return $v }
+
+    # 'IPv4:port'
+    if ($v -match '^(?<host>\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$') {
+        $hostPart = $Matches['host']
+        if (Test-RdpAuditIpString -Value $hostPart) { return $hostPart }
+    }
+
     return '' # 'LOCAL', имя хоста и т.п. — это не IP-источник
+}
+
+function Get-RdpAuditXmlChildElement {
+    <#
+    .SYNOPSIS
+        Возвращает первый дочерний элемент с указанным локальным именем
+        (без учёта регистра и namespace).
+
+    .DESCRIPTION
+        Обход по ChildNodes, а не по свойству вида $doc.Event.EventData:
+        при Set-StrictMode -Version Latest обращение к отсутствующему свойству
+        XML-объекта бросает исключение, из-за чего события Gateway (без
+        EventData) раньше давали пустую карту полей.
+    #>
+    param(
+        [AllowNull()][System.Xml.XmlNode]$Parent,
+        [string]$LocalName
+    )
+    if ($null -eq $Parent) { return $null }
+    foreach ($child in @($Parent.ChildNodes)) {
+        if ($child -is [System.Xml.XmlElement] -and $child.LocalName -ieq $LocalName) { return $child }
+    }
+    return $null
 }
 
 function Get-RdpAuditXmlEventData {
     <#
     .SYNOPSIS
-        Разбирает XML события и возвращает хеш-таблицу {имя Data -> значение}.
-        Имена полей в XML события (ToXml) стабильны и не зависят от локали.
+        Разбирает XML события и возвращает карту {имя поля -> значение}.
+
+    .DESCRIPTION
+        Поддерживаются три источника полей:
+          1) <EventData><Data Name='Поле'>значение</Data> — Security-журнал;
+          2) <UserData><EventInfo><Поле>значение</Поле></EventInfo></UserData> —
+             события RDP Gateway (200/300/302/303/312), namespace 'aag';
+          3) <EventData><Data>значение</Data> без атрибута Name — позиционные
+             значения, доступны по служебным ключам '#1', '#2', ... (с 1).
+
+        При совпадении имён выигрывает поле из EventData (формат Security),
+        затем из UserData. Имена полей в XML стабильны и не зависят от локали;
+        поиск по имени — без учёта регистра (см. Get-RdpAuditDataValue).
+        Битый XML не роняет прогон: возвращается то, что удалось прочитать.
     #>
     param([string]$XmlText)
-    $map = @{}
+    $map = [ordered]@{}
     if ([string]::IsNullOrWhiteSpace($XmlText)) { return $map }
+
+    $positional = [System.Collections.Generic.List[string]]::new()
+
     try {
         [xml]$doc = $XmlText
-        $eventData = $doc.Event.EventData
-        if ($null -ne $eventData -and $null -ne $eventData.Data) {
-            foreach ($d in @($eventData.Data)) {
-                # Имя поля — атрибут Name элемента Data (у XmlElement .Name — это имя тега)
-                $name = $null
-                if ($null -ne $d.Attributes) {
-                    foreach ($attr in $d.Attributes) {
-                        if ($attr.Name -ieq 'Name') { $name = [string]$attr.Value; break }
-                    }
+        $root = $doc.DocumentElement
+
+        # 1) EventData/Data: именованные -> карта, безымянные -> позиционный список
+        $eventData = Get-RdpAuditXmlChildElement -Parent $root -LocalName 'EventData'
+        if ($null -ne $eventData) {
+            foreach ($d in @($eventData.ChildNodes)) {
+                if ($d -isnot [System.Xml.XmlElement]) { continue }
+                $name = $d.GetAttribute('Name') # '' если атрибута нет
+                $value = "$($d.InnerText)".Trim()
+                if (-not [string]::IsNullOrEmpty($name)) {
+                    if (-not $map.Contains($name)) { $map[$name] = $value }
                 }
-                if ($null -ne $name) {
-                    $value = "$($d.InnerText)".Trim()
-                    if (-not $map.ContainsKey($name)) { $map[$name] = $value }
+                else {
+                    $positional.Add($value)
+                }
+            }
+        }
+
+        # 2) UserData/<секция>/<поле> — реальный формат событий RDP Gateway
+        $userData = Get-RdpAuditXmlChildElement -Parent $root -LocalName 'UserData'
+        if ($null -ne $userData) {
+            foreach ($section in @($userData.ChildNodes)) {
+                if ($section -isnot [System.Xml.XmlElement]) { continue }
+                foreach ($field in @($section.ChildNodes)) {
+                    if ($field -isnot [System.Xml.XmlElement]) { continue }
+                    $name = [string]$field.LocalName
+                    if ([string]::IsNullOrEmpty($name)) { continue }
+                    if (-not $map.Contains($name)) {
+                        $map[$name] = "$($field.InnerText)".Trim()
+                    }
                 }
             }
         }
     }
     catch {
-        # Битый XML не должен ронять весь прогон: вернуть пустую карту
+        # Битый XML не должен ронять весь прогон: вернуть прочитанное
     }
+
+    # 3) Позиционные значения — по служебным ключам '#1', '#2', ...
+    for ($i = 0; $i -lt $positional.Count; $i++) {
+        $map['#' + ($i + 1)] = $positional[$i]
+    }
+
     return $map
 }
 
@@ -117,7 +220,7 @@ function Get-RdpAuditDataValue {
         Достаёт значение из карты EventData по имени поля (без учёта регистра).
     #>
     param(
-        [hashtable]$Data,
+        [System.Collections.IDictionary]$Data,
         [string]$Name,
         [AllowNull()]$Default
     )
@@ -241,29 +344,32 @@ function ConvertFrom-RdpAuditGatewayEvent {
     $time = $Record.TimeCreated
     $id = [int]$Record.Id
 
-    # IP клиента: устойчивое извлечение по имени поля (IpAddress/RemoteIP/ClientIP)
-    # с fallback: первое значение в EventData, похожее на IP.
+    # IP клиента: сначала именованные поля (реальный формат Gateway —
+    # UserData/EventInfo/IpAddress), затем любое значение, которое является
+    # IP-адресом (позиционные Data без Name, новые имена полей). Порт снимается.
     $ip = ''
-    foreach ($name in @('IPAddress', 'RemoteIP', 'ClientIP', 'ClientAddress')) {
-        $v = Get-RdpAuditDataValue -Data $data -Name $name -Default ''
-        if (Test-RdpAuditIpString -Value $v) { $ip = $v; break }
+    foreach ($name in @('IpAddress', 'RemoteIP', 'ClientIP', 'ClientAddress', 'SourceAddress')) {
+        $candidate = ConvertTo-RdpAuditIpOrEmpty -Value (Get-RdpAuditDataValue -Data $data -Name $name -Default '')
+        if ($candidate -ne '') { $ip = $candidate; break }
     }
     if ($ip -eq '') {
         foreach ($key in $data.Keys) {
-            if (Test-RdpAuditIpString -Value $data[$key]) { $ip = "$($data[$key])".Trim(); break }
+            $candidate = ConvertTo-RdpAuditIpOrEmpty -Value $data[$key]
+            if ($candidate -ne '') { $ip = $candidate; break }
         }
     }
 
-    # Учётная запись: по имени поля (username/user/accountName/account), иначе первое не-IP значение
+    # Учётная запись: по имени поля (Username/user/accountName/account), иначе
+    # значение вида DOMAIN\user или user@domain (позиционные Data без Name)
     $account = ''
-    foreach ($name in @('username', 'user', 'accountname', 'account', 'AccountName')) {
+    foreach ($name in @('Username', 'user', 'accountname', 'account')) {
         $v = Get-RdpAuditDataValue -Data $data -Name $name -Default ''
-        if ($v -ne '' -and -not (Test-RdpAuditIpString -Value $v)) { $account = $v; break }
+        if ($v -ne '') { $account = $v; break }
     }
     if ($account -eq '') {
         foreach ($key in $data.Keys) {
             $v = "$($data[$key])".Trim()
-            if ($v -ne '' -and -not (Test-RdpAuditIpString -Value $v)) { $account = $v; break }
+            if ($v -match '^[^\\\s]+\\[^\\\s]+$' -or $v -match '^[^\s@]+@[^\s@]+$') { $account = $v; break }
         }
     }
 
@@ -274,6 +380,18 @@ function ConvertFrom-RdpAuditGatewayEvent {
         301 { $details = 'Отказ подключения через RDP Gateway (ресурс недоступен)' }
         default { return $null }
     }
+
+    # Дополнительный контекст (есть в событиях Gateway) — дописывается в Details
+    $extra = [System.Collections.Generic.List[string]]::new()
+    $resource = Get-RdpAuditDataValue -Data $data -Name 'Resource' -Default ''
+    if ($resource -ne '') { $extra.Add("ресурс: $resource") }
+    $protocol = Get-RdpAuditDataValue -Data $data -Name 'ConnectionProtocol' -Default ''
+    if ($protocol -ne '') { $extra.Add("протокол: $protocol") }
+    $authType = Get-RdpAuditDataValue -Data $data -Name 'AuthType' -Default ''
+    if ($authType -ne '') { $extra.Add("аутентификация: $authType") }
+    $errorCode = Get-RdpAuditDataValue -Data $data -Name 'ErrorCode' -Default ''
+    if ($errorCode -ne '' -and $errorCode -ne '0') { $extra.Add("код ошибки: $errorCode") }
+    if ($extra.Count -gt 0) { $details = "$details ($($extra -join ', '))" }
 
     return New-RdpAuditEvent `
         -Time $time `

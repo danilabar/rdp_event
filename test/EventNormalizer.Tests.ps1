@@ -171,6 +171,83 @@ function Test-RdpAuditNormalizerGatewayEvents {
     Assert-Match $e301.Details 'Отказ' -Message '301 должен распознаваться как отказ подключения'
 }
 
+function Test-RdpAuditNormalizerGatewayUserDataRealShape {
+    <#
+    Проверка: события Gateway в реальной форме <UserData><EventInfo> (namespace
+    'aag') — IP клиента и учётная запись извлекаются, контекст попадает в Details.
+    #>
+    $gw = Get-RdpAuditGatewayUserDataFixture # уже массив записей (return , $list)
+    # Порядок: [0]=300, [1]=302, [2]=200, [3]=301 позиционный, [4]=300 с портом, [5]=300 без IP
+
+    $e300 = ConvertFrom-RdpAuditGatewayEvent -Record $gw[0]
+    Assert-NotNull $e300 -Message '300 с UserData должен нормализоваться'
+    Assert-Equal 'Gateway' $e300.Source
+    Assert-Equal 300 $e300.EventId
+    Assert-Equal '203.0.113.10' $e300.IpSource -Message '300: IP из UserData/EventInfo/IpAddress'
+    Assert-Equal 'CORP\ivanov' $e300.Account -Message '300: учётная запись из UserData/EventInfo/Username'
+    Assert-Match $e300.Details 'srv-1\.corp\.local' -Message '300: ресурс должен попасть в Details'
+
+    $e302 = ConvertFrom-RdpAuditGatewayEvent -Record $gw[1]
+    Assert-NotNull $e302
+    Assert-Equal 302 $e302.EventId
+    Assert-Equal '203.0.113.10' $e302.IpSource -Message '302: IP из UserData'
+    Assert-Match $e302.Details 'HTTP' -Message '302: протокол должен попасть в Details'
+
+    $e200 = ConvertFrom-RdpAuditGatewayEvent -Record $gw[2]
+    Assert-NotNull $e200
+    Assert-Equal 200 $e200.EventId
+    Assert-Equal '198.51.100.7' $e200.IpSource -Message '200: IP из UserData'
+    Assert-Equal 'CORP\petrov' $e200.Account -Message '200: учётная запись из UserData'
+    Assert-Match $e200.Details 'NTLM' -Message '200: метод аутентификации должен попасть в Details'
+    Assert-Match $e200.Details 'Отказ' -Message '200 — отказ подключения'
+}
+
+function Test-RdpAuditNormalizerGatewayPositionalData {
+    <#
+    Проверка: события Gateway с позиционными <Data> без атрибута Name —
+    IP и учётная запись извлекаются без знания точного порядка полей.
+    #>
+    $gw = Get-RdpAuditGatewayUserDataFixture
+    $e301 = ConvertFrom-RdpAuditGatewayEvent -Record $gw[3]
+    Assert-NotNull $e301 -Message '301 с позиционными Data должен нормализоваться'
+    Assert-Equal 301 $e301.EventId
+    Assert-Equal '192.0.2.55' $e301.IpSource -Message '301: IP найден среди позиционных значений'
+    Assert-Equal 'CORP\sidorov' $e301.Account -Message '301: учётная запись найдена среди позиционных значений'
+    Assert-Match $e301.Details 'Отказ' -Message '301 — отказ подключения'
+}
+
+function Test-RdpAuditNormalizerGatewayIpWithPort {
+    <#
+    Проверка: IP с портом ('203.0.113.10:63920', как в событии 312) сохраняется
+    без порта — иначе не совпадут whitelist/baseline и счётчики brute-force.
+    #>
+    $gw = Get-RdpAuditGatewayUserDataFixture
+    $e = ConvertFrom-RdpAuditGatewayEvent -Record $gw[4]
+    Assert-NotNull $e
+    Assert-Equal '203.0.113.10' $e.IpSource -Message 'Порт должен быть снят с IP'
+    Assert-NotMatch $e.IpSource ':' -Message 'В IpSource не должно остаться двоеточия/порта'
+}
+
+function Test-RdpAuditNormalizerGatewayEmptyIpInUserData {
+    <#
+    Проверка: пустой IpAddress в UserData — событие не отбрасывается,
+    IP пустой, учётная запись сохраняется; строка вида 'host:port' не считается IP.
+    #>
+    $gw = Get-RdpAuditGatewayUserDataFixture
+    $e = ConvertFrom-RdpAuditGatewayEvent -Record $gw[5]
+    Assert-NotNull $e -Message '300 без IP не должен отбрасываться'
+    Assert-Equal '' $e.IpSource -Message 'Пустой IpAddress -> пустой IP'
+    Assert-Equal 'CORP\empty' $e.Account
+
+    # 'server1:3389' — это ресурс, а не IP: не должен попасть в IpSource
+    $rec = New-RdpAuditFixtureRecord -Id 300 -TimeCreated ([datetime]'2026-12-15T12:06:00') -RecordId 306 `
+        -Channel 'Microsoft-Windows-TerminalServices-Gateway/Operational' `
+        -EventData @{ username = 'corp\ivanov'; resource = 'server1:3389' }
+    $e2 = ConvertFrom-RdpAuditGatewayEvent -Record $rec
+    Assert-NotNull $e2
+    Assert-Equal '' $e2.IpSource -Message 'Ресурс host:port не должен приниматься за IP'
+}
+
 function Test-RdpAuditNormalizerSourceDistinguishes {
     <#
     Проверка (2.6): события Security и Gateway сопоставимы по структуре,
