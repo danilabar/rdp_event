@@ -155,6 +155,34 @@ function Test-RdpAuditCliUsageUnknownCommandExit2 {
     }
 }
 
+function Test-RdpAuditCliInspectInvalidArgsExit2 {
+    <#
+    Проверка: команда inspect — диагностика разбора журналов. Неверные
+    -source/-limit завершаются кодом 2 с понятным сообщением, а usage
+    перечисляет команду inspect. Живой журнал здесь не читается.
+    #>
+    $dir = Get-TestCliTempDir
+    try {
+        $cfgPath = New-TestCliConfig -Dir $dir -Name 'inspect'
+
+        $r1 = Invoke-TestCliCommand -CliArgs @('inspect', '-config', $cfgPath, '-source', 'Bogus') `
+            -OutFile (Join-Path $dir 'o1.txt') -ErrFile (Join-Path $dir 'e1.txt')
+        Assert-Equal 2 $r1.ExitCode -Message 'Неверный -source — код 2'
+        Assert-Match $r1.Stderr 'Неверный источник' -Message 'Неверный -source — сообщение в stderr'
+
+        $r2 = Invoke-TestCliCommand -CliArgs @('inspect', '-config', $cfgPath, '-limit', '0') `
+            -OutFile (Join-Path $dir 'o2.txt') -ErrFile (Join-Path $dir 'e2.txt')
+        Assert-Equal 2 $r2.ExitCode -Message 'Неверный -limit — код 2'
+        Assert-Match $r2.Stderr 'Неверное значение -limit' -Message 'Неверный -limit — сообщение в stderr'
+
+        $r3 = Invoke-TestCliCommand -CliArgs @() -OutFile (Join-Path $dir 'o3.txt') -ErrFile (Join-Path $dir 'e3.txt')
+        Assert-Match $r3.Stdout 'inspect' -Message 'usage должен перечислять команду inspect'
+    }
+    finally {
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    }
+}
+
 function Test-RdpAuditCliConfigErrorExit1 {
     <#
     Проверка 6.4: невалидный JSON-конфиг — сообщение об ошибке конфигурации и код 1.

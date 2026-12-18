@@ -34,24 +34,57 @@ function New-RdpAuditFixtureRecord {
 
     .PARAMETER EventData
         Хеш-таблица {имя поля -> значение} — содержимое секции EventData XML.
+
+    .PARAMETER UserData
+        Хеш-таблица {имя поля -> значение} — содержимое <UserData><EventInfo>
+        (реальный формат событий RDP Gateway: Username, IpAddress, Resource,
+        AuthType, ConnectionProtocol, ErrorCode).
+
+    .PARAMETER PositionalData
+        Массив значений для <EventData><Data>...</Data> БЕЗ атрибута Name
+        (позиционные поля, формат части событий Gateway).
     #>
     param(
         [int]$Id,
         [datetime]$TimeCreated,
         [long]$RecordId,
         [string]$Channel = 'Security',
-        [hashtable]$EventData
+        [hashtable]$EventData,
+        [hashtable]$UserData,
+        [string[]]$PositionalData
     )
     $sb = [System.Text.StringBuilder]::new()
-    foreach ($key in $EventData.Keys) {
-        $escaped = [System.Security.SecurityElement]::Escape("$($EventData[$key])")
-        [void]$sb.Append("<Data Name='$key'>$escaped</Data>")
+    if ($null -ne $EventData) {
+        foreach ($key in $EventData.Keys) {
+            $escaped = [System.Security.SecurityElement]::Escape("$($EventData[$key])")
+            [void]$sb.Append("<Data Name='$key'>$escaped</Data>")
+        }
     }
+    if ($null -ne $PositionalData) {
+        foreach ($value in $PositionalData) {
+            $escaped = [System.Security.SecurityElement]::Escape("$value")
+            [void]$sb.Append("<Data>$escaped</Data>")
+        }
+    }
+    $eventDataXml = ''
+    if ($sb.Length -gt 0) { $eventDataXml = "<EventData>$($sb.ToString())</EventData>" }
+
+    $userDataXml = ''
+    if ($null -ne $UserData) {
+        $ub = [System.Text.StringBuilder]::new()
+        foreach ($key in $UserData.Keys) {
+            $escaped = [System.Security.SecurityElement]::Escape("$($UserData[$key])")
+            [void]$ub.Append("<$key>$escaped</$key>")
+        }
+        # xmlns='aag' — как в реальных событиях Gateway
+        $userDataXml = "<UserData><EventInfo xmlns='aag'>$($ub.ToString())</EventInfo></UserData>"
+    }
+
     $systemTime = $TimeCreated.ToUniversalTime().ToString('o')
     $xml = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>" +
         "<System><EventID>$Id</EventID><TimeCreated SystemTime='$systemTime'/>" +
         "<EventRecordID>$RecordId</EventRecordID><Channel>$Channel</Channel></System>" +
-        "<EventData>$($sb.ToString())</EventData></Event>"
+        "$eventDataXml$userDataXml</Event>"
     $record = [pscustomobject]@{
         Id          = $Id
         TimeCreated = $TimeCreated
@@ -105,6 +138,42 @@ function Get-RdpAuditGatewayFixtures {
             -EventData @{ username = 'corp\sidorov'; IPAddress = '198.51.100.42'; resource = 'server2:3389' }),
         (New-RdpAuditFixtureRecord -Id 301 -TimeCreated ([datetime]'2026-12-15T11:04:00') -RecordId 204 -Channel $gwChannel `
             -EventData @{ username = 'corp\sidorov'; IPAddress = '198.51.100.42' })
+    )
+    return , $list
+}
+
+function Get-RdpAuditGatewayUserDataFixture {
+    <#
+    .SYNOPSIS
+        Фикстуры Gateway в РЕАЛЬНОЙ форме события: <UserData><EventInfo xmlns='aag'>
+        (Username, IpAddress, Resource, AuthType, ConnectionProtocol, ErrorCode).
+
+    .DESCRIPTION
+        Именно так выглядят события 200/300/302/303/312 в журнале
+        Microsoft-Windows-TerminalServices-Gateway/Operational. Форма EventData
+        из Get-RdpAuditGatewayFixtures — синтетическая, она эту ветку не проверяет.
+
+        Порядок: [0]=300, [1]=302, [2]=200, [3]=301 (позиционные Data без Name),
+        [4]=300 с портом в IpAddress, [5]=300 с пустым IpAddress.
+        IP — из документационных диапазонов (RFC 5737).
+    #>
+    $gwChannel = 'Microsoft-Windows-TerminalServices-Gateway/Operational'
+    $list = @(
+        (New-RdpAuditFixtureRecord -Id 300 -TimeCreated ([datetime]'2026-12-15T12:00:00') -RecordId 300 -Channel $gwChannel `
+            -UserData @{ Username = 'CORP\ivanov'; IpAddress = '203.0.113.10'; AuthType = ''; Resource = 'srv-1.corp.local'; ConnectionProtocol = ''; ErrorCode = '0' }),
+        (New-RdpAuditFixtureRecord -Id 302 -TimeCreated ([datetime]'2026-12-15T12:01:00') -RecordId 301 -Channel $gwChannel `
+            -UserData @{ Username = 'CORP\ivanov'; IpAddress = '203.0.113.10'; AuthType = ''; Resource = 'srv-1.corp.local'; ConnectionProtocol = 'HTTP'; ErrorCode = '0' }),
+        (New-RdpAuditFixtureRecord -Id 200 -TimeCreated ([datetime]'2026-12-15T12:02:00') -RecordId 302 -Channel $gwChannel `
+            -UserData @{ Username = 'CORP\petrov'; IpAddress = '198.51.100.7'; AuthType = 'NTLM'; Resource = ''; ConnectionProtocol = 'HTTP'; ErrorCode = '0' }),
+        # 301 в форме позиционных Data без атрибута Name (шаблон сообщения %1..%6)
+        (New-RdpAuditFixtureRecord -Id 301 -TimeCreated ([datetime]'2026-12-15T12:03:00') -RecordId 303 -Channel $gwChannel `
+            -PositionalData @('CORP\sidorov', '192.0.2.55', 'NTLM', 'srv-2.corp.local', 'HTTP', '5')),
+        # порт в IpAddress (как в событии 312) — должен быть снят
+        (New-RdpAuditFixtureRecord -Id 300 -TimeCreated ([datetime]'2026-12-15T12:04:00') -RecordId 304 -Channel $gwChannel `
+            -UserData @{ Username = 'CORP\ivanov'; IpAddress = '203.0.113.10:63920'; AuthType = ''; Resource = ''; ConnectionProtocol = ''; ErrorCode = '0' }),
+        # пустой IpAddress — событие не отбрасывается, IP ''
+        (New-RdpAuditFixtureRecord -Id 300 -TimeCreated ([datetime]'2026-12-15T12:05:00') -RecordId 305 -Channel $gwChannel `
+            -UserData @{ Username = 'CORP\empty'; IpAddress = ''; AuthType = ''; Resource = ''; ConnectionProtocol = ''; ErrorCode = '0' })
     )
     return , $list
 }

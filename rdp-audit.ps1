@@ -52,7 +52,16 @@ param(
     [string]$MailOutFile,
 
     # loop: диагностический режим — выполнить не более N циклов и выйти (0 = бесконечно)
-    [int]$MaxCycles = 0
+    [int]$MaxCycles = 0,
+
+    # inspect: какой журнал разбирать (Gateway | Security)
+    [string]$Source = 'Gateway',
+
+    # inspect: сколько последних событий показать
+    [int]$Limit = 5,
+
+    # inspect: дополнительно печатать исходный XML события
+    [switch]$Raw
 )
 
 Set-StrictMode -Version Latest
@@ -85,6 +94,7 @@ rdp-audit — аудит RDP-подключений Windows
     dry-run       Пробный прогон: уведомления пишутся в консоль/файл, без SMTP
     loop          Непрерывный мониторинг с интервалом scheduling.loopIntervalMinutes
     print-config  Показать текущую конфигурацию (секреты скрыты)
+    inspect       Диагностика: показать разобранные поля последних событий журнала
     test-mail     Проверить отправку SMTP-уведомления
     install       Установить задачу мониторинга (Scheduled Task)
     uninstall     Удалить задачу мониторинга (Scheduled Task)
@@ -98,6 +108,9 @@ rdp-audit — аудит RDP-подключений Windows
                         (переопределяет scheduling.mailOutFile из конфига)
     -maxCycles <N>      loop: ДИАГНОСТИЧЕСКИЙ режим — выполнить N циклов и выйти
                         с кодом 0 (интервал между циклами не выдерживается)
+    -source <имя>       inspect: журнал для разбора — Gateway (по умолчанию) или Security
+    -limit <N>          inspect: сколько последних событий показать (по умолчанию 5)
+    -raw                inspect: печатать исходный XML события
     -whatIf             install/uninstall: показать, что будет сделано, НЕ изменяя
                         Планировщик задач (никакой регистрации/удаления)
 
@@ -492,6 +505,112 @@ function Invoke-RdpAuditTestMail {
     }
 }
 
+function Invoke-RdpAuditInspect {
+    <#
+    .SYNOPSIS
+        Диагностика разбора журналов: печатает последние события и результат их
+        нормализации. Только чтение — позиции, состояние и письма не меняются.
+
+    .DESCRIPTION
+        Нужна для проверки на реальном хосте: видно, какие поля удалось прочитать
+        из XML (именованные Data, позиционные Data, UserData/EventInfo) и что из них
+        получилось в Account/IpSource/Details. Код возврата: 0 — успех,
+        1 — журнал недоступен, 2 — неверные параметры.
+
+    .PARAMETER Config
+        Словарь конфигурации (events.gatewayLogName, events.processEventIds).
+
+    .PARAMETER Source
+        'Gateway' (по умолчанию) или 'Security'.
+
+    .PARAMETER Limit
+        Сколько последних событий показать (1..100).
+
+    .PARAMETER Raw
+        Печатать исходный XML события целиком.
+    #>
+    param(
+        [AllowNull()]$Config,
+        [string]$Source = 'Gateway',
+        [int]$Limit = 5,
+        [switch]$Raw
+    )
+
+    $sourceName = "$Source".Trim()
+    if ($sourceName -notin @('Gateway', 'Security')) {
+        [Console]::Error.WriteLine("Неверный источник: $sourceName (ожидается Gateway или Security)")
+        return 2
+    }
+    if ($Limit -lt 1 -or $Limit -gt 100) {
+        [Console]::Error.WriteLine("Неверное значение -limit: $Limit (допустимо 1..100)")
+        return 2
+    }
+
+    if ($sourceName -eq 'Gateway') {
+        $logName = Get-RdpAuditGatewayLogName -Config $Config
+        $ids = @(300, 302, 200, 301)
+    }
+    else {
+        $logName = 'Security'
+        $ids = @(Get-RdpAuditSecurityEventIds -Config $Config)
+    }
+
+    try {
+        $records = @(Get-WinEvent -FilterHashtable @{ LogName = $logName; Id = $ids } -MaxEvents $Limit -ErrorAction Stop)
+    }
+    catch {
+        [Console]::Error.WriteLine("Не удалось прочитать журнал '$logName': $($_.Exception.Message)")
+        return 1
+    }
+
+    if ($records.Count -eq 0) {
+        [Console]::Out.WriteLine("В журнале '$logName' нет событий с ID $($ids -join ', ').")
+        return 0
+    }
+
+    [Console]::Out.WriteLine("Журнал: $logName")
+    [Console]::Out.WriteLine("ID событий: $($ids -join ', '); показано $($records.Count) последних")
+    $index = 0
+    foreach ($record in $records) {
+        $index++
+        [Console]::Out.WriteLine('')
+        [Console]::Out.WriteLine(("--- [{0}] EventID {1}, {2:yyyy-MM-dd HH:mm:ss}, запись #{3} ---" -f $index, $record.Id, $record.TimeCreated, $record.RecordId))
+
+        $data = Get-RdpAuditXmlEventData -XmlText $record.ToXml()
+        if ($data.Count -gt 0) {
+            [Console]::Out.WriteLine('  Поля события:')
+            foreach ($key in $data.Keys) {
+                [Console]::Out.WriteLine(("    {0} = [{1}]" -f $key, $data[$key]))
+            }
+        }
+        else {
+            [Console]::Out.WriteLine('  Поля события: (не распознаны)')
+        }
+
+        if ($sourceName -eq 'Gateway') {
+            $normalized = ConvertFrom-RdpAuditGatewayEvent -Record $record
+        }
+        else {
+            $normalized = ConvertFrom-RdpAuditSecurityEvent -Record $record
+        }
+
+        if ($null -eq $normalized) {
+            [Console]::Out.WriteLine('  Результат нормализации: событие не участвует в аудите (не RDP-вход)')
+        }
+        else {
+            [Console]::Out.WriteLine(("  Результат нормализации: Account='{0}' Domain='{1}' IpSource='{2}' LogonType={3}" -f $normalized.Account, $normalized.Domain, $normalized.IpSource, $normalized.LogonType))
+            [Console]::Out.WriteLine(("  Details: {0}" -f $normalized.Details))
+        }
+
+        if ($Raw) {
+            [Console]::Out.WriteLine('  XML:')
+            [Console]::Out.WriteLine($record.ToXml())
+        }
+    }
+
+    return 0
+}
+
 # --- Диспетчер команд ---
 $Command = "$Command".Trim()
 if ([string]::IsNullOrWhiteSpace($Command)) {
@@ -499,7 +618,7 @@ if ([string]::IsNullOrWhiteSpace($Command)) {
     exit 2
 }
 
-$knownCommands = @('run-once', 'dry-run', 'loop', 'print-config', 'test-mail', 'install', 'uninstall')
+$knownCommands = @('run-once', 'dry-run', 'loop', 'print-config', 'inspect', 'test-mail', 'install', 'uninstall')
 if ($Command.ToLower() -notin $knownCommands) {
     [Console]::Error.WriteLine("Неизвестная команда: $Command")
     Show-RdpAuditUsage
@@ -540,6 +659,10 @@ switch ($Command.ToLower()) {
     }
     'loop' {
         $exitCode = Invoke-RdpAuditLoop -Config $cfg -DryRun:$DryRun -MailOutFile $MailOutFile -MaxCycles $MaxCycles
+        exit $exitCode
+    }
+    'inspect' {
+        $exitCode = Invoke-RdpAuditInspect -Config $cfg -Source $Source -Limit $Limit -Raw:$Raw
         exit $exitCode
     }
     'test-mail' {
